@@ -22,7 +22,14 @@ import (
 func main() {
 	addr := env("ADDR", ":8090")
 	dbPath := env("DB_PATH", "whatsapp.db")
-	corsOrigins := strings.Split(env("CORS_ORIGINS", "http://localhost:3000,http://localhost:3001"), ",")
+	var corsOrigins []string
+	for _, o := range strings.Split(env("CORS_ORIGINS", "http://localhost:3000,http://localhost:3001"), ",") {
+		// Browsers send the origin without a trailing slash; tolerate "https://a.com/ , ...".
+		if o = strings.TrimRight(strings.TrimSpace(o), "/"); o != "" {
+			corsOrigins = append(corsOrigins, o)
+		}
+	}
+	log.Printf("CORS origins: %s", strings.Join(corsOrigins, ", "))
 	logLevel := env("LOG_LEVEL", "INFO")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
