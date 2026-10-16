@@ -13,6 +13,7 @@ import (
 	"github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -92,23 +93,20 @@ func NewManager(ctx context.Context, dbPath string, log waLog.Logger) (*Manager,
 		state:     State{Status: StatusDisconnected},
 		subs:      make(map[chan Event]struct{}),
 	}
-	if err := m.newClient(ctx); err != nil {
-		return nil, err
+	device, err := container.GetFirstDevice(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get device: %w", err)
 	}
+	m.setClient(device)
 	return m, nil
 }
 
-func (m *Manager) newClient(ctx context.Context) error {
-	device, err := m.container.GetFirstDevice(ctx)
-	if err != nil {
-		return fmt.Errorf("get device: %w", err)
-	}
+func (m *Manager) setClient(device *store.Device) {
 	cli := whatsmeow.NewClient(device, m.log.Sub("Client"))
 	cli.AddEventHandler(m.handleEvent)
 	m.mu.Lock()
 	m.client = cli
 	m.mu.Unlock()
-	return nil
 }
 
 // Start reconnects an existing session. Without a stored session it stays disconnected
@@ -363,7 +361,8 @@ func (m *Manager) handleEvent(evt any) {
 			m.setState(func(s *State) { s.Status = StatusConnecting })
 		}
 	case *events.LoggedOut:
-		m.onLoggedOut(fmt.Sprintf("logout dari perangkat: %s", e.Reason.String()))
+		m.log.Infof("logged out: %s", e.Reason.String())
+		m.onLoggedOut("Sesi WhatsApp dikeluarkan dari perangkat lain. Silakan scan QR ulang.")
 	case *events.StreamReplaced:
 		m.setState(func(s *State) {
 			*s = State{Status: StatusDisconnected, Error: "sesi diambil alih oleh koneksi lain"}
@@ -381,10 +380,11 @@ func (m *Manager) handleEvent(evt any) {
 }
 
 func (m *Manager) onLoggedOut(reason string) {
-	// The device row is deleted on logout, so start over with a fresh device.
-	if err := m.newClient(context.Background()); err != nil {
-		m.log.Errorf("recreate client: %v", err)
-	}
+	// Start over with a fresh, unpaired device. Don't reload from the database:
+	// whatsmeow dispatches events.LoggedOut before it deletes the device row, so
+	// GetFirstDevice could still return the logged-out session and Login would then
+	// refuse with "sudah login".
+	m.setClient(m.container.NewDevice())
 	m.setState(func(s *State) { *s = State{Status: StatusDisconnected, Error: reason} })
 }
 
