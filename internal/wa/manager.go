@@ -315,6 +315,8 @@ func (m *Manager) getClient() *whatsmeow.Client {
 	return m.client
 }
 
+// setState runs fn while holding m.mu, so fn must not call methods that lock m.mu
+// (getClient, State, ...): sync.RWMutex is not reentrant and that would deadlock.
 func (m *Manager) setState(fn func(*State)) {
 	m.mu.Lock()
 	fn(&m.state)
@@ -355,7 +357,8 @@ func (m *Manager) handleEvent(evt any) {
 			*s = State{Status: StatusConnected, JID: cli.Store.ID.ToNonAD().String(), PushName: cli.Store.PushName}
 		})
 	case *events.PushNameSetting:
-		m.setState(func(s *State) { s.PushName = m.getClient().Store.PushName })
+		name := m.getClient().Store.PushName
+		m.setState(func(s *State) { s.PushName = name })
 	case *events.Disconnected:
 		if m.State().Status == StatusConnected {
 			m.setState(func(s *State) { s.Status = StatusConnecting })
