@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -134,7 +135,15 @@ func (s *Server) createBroadcast(w http.ResponseWriter, r *http.Request) {
 		Message    string              `json:"message"`
 		wa.BroadcastSettings
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	// Plain JSON, or multipart/form-data with the same JSON in field "data" plus a "file".
+	var file *wa.File
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		var err error
+		if file, err = readMultipartBroadcast(w, r, &body); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+	} else if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, errors.New("body JSON tidak valid"))
 		return
 	}
@@ -142,7 +151,11 @@ func (s *Server) createBroadcast(w http.ResponseWriter, r *http.Request) {
 	for _, to := range body.To {
 		targets = append(targets, wa.RecipientInput{To: to})
 	}
-	b, err := s.wa.StartBroadcast(body.Message, targets, body.BroadcastSettings)
+	// Uploading the file to WhatsApp happens before the response; stay under a typical
+	// reverse proxy's 60 s read timeout.
+	ctx, cancel := context.WithTimeout(r.Context(), 50*time.Second)
+	defer cancel()
+	b, err := s.wa.StartBroadcast(ctx, body.Message, targets, body.BroadcastSettings, file)
 	switch {
 	case errors.Is(err, wa.ErrNotConnected):
 		writeError(w, http.StatusServiceUnavailable, err)
@@ -153,6 +166,39 @@ func (s *Server) createBroadcast(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusAccepted, b)
 	}
+}
+
+// readMultipartBroadcast decodes the "data" JSON field into body and returns the optional
+// "file" field.
+func readMultipartBroadcast(w http.ResponseWriter, r *http.Request, body any) (*wa.File, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, wa.MaxAttachmentBytes+8<<20)
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			return nil, fmt.Errorf("ukuran file maksimal %d MB", wa.MaxAttachmentBytes>>20)
+		}
+		return nil, errors.New("form upload tidak valid")
+	}
+	defer r.MultipartForm.RemoveAll()
+	if err := json.Unmarshal([]byte(r.FormValue("data")), body); err != nil {
+		return nil, errors.New("field 'data' harus berisi JSON yang valid")
+	}
+	f, hdr, err := r.FormFile("file")
+	if errors.Is(err, http.ErrMissingFile) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errors.New("file tidak bisa dibaca")
+	}
+	defer f.Close()
+	if hdr.Size > wa.MaxAttachmentBytes {
+		return nil, fmt.Errorf("ukuran file maksimal %d MB", wa.MaxAttachmentBytes>>20)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, errors.New("file tidak bisa dibaca")
+	}
+	return &wa.File{Name: hdr.Filename, MimeType: hdr.Header.Get("Content-Type"), Data: data}, nil
 }
 
 func (s *Server) getBroadcast(w http.ResponseWriter, r *http.Request) {

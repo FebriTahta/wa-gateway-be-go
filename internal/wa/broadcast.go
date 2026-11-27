@@ -66,7 +66,8 @@ type RecipientInput struct {
 
 type Broadcast struct {
 	ID         string            `json:"id"`
-	Message    string            `json:"message"` // template, may contain {vars} and {a|b} spintax
+	Message    string            `json:"message"`              // template, may contain {vars} and {a|b} spintax
+	Attachment *Attachment       `json:"attachment,omitempty"` // file sent with the message as caption
 	Settings   BroadcastSettings `json:"settings"`
 	Status     BroadcastStatus   `json:"status"`
 	Note       string            `json:"note,omitempty"` // what the job is currently doing
@@ -122,11 +123,12 @@ func (s BroadcastSettings) validate() error {
 }
 
 // StartBroadcast validates the input and starts sending in the background. Only one
-// broadcast may be active at a time so pacing settings are never bypassed.
-func (m *Manager) StartBroadcast(message string, to []RecipientInput, settings BroadcastSettings) (BroadcastDetail, error) {
+// broadcast may be active at a time so pacing settings are never bypassed. With a file,
+// it is uploaded once and sent to every recipient with the message as its caption.
+func (m *Manager) StartBroadcast(ctx context.Context, message string, to []RecipientInput, settings BroadcastSettings, file *File) (BroadcastDetail, error) {
 	message = strings.TrimSpace(message)
-	if message == "" {
-		return BroadcastDetail{}, errors.New("pesan wajib diisi")
+	if message == "" && file == nil {
+		return BroadcastDetail{}, errors.New("pesan atau file wajib diisi")
 	}
 	if err := settings.validate(); err != nil {
 		return BroadcastDetail{}, err
@@ -166,15 +168,28 @@ func (m *Manager) StartBroadcast(message string, to []RecipientInput, settings B
 		return BroadcastDetail{}, fmt.Errorf("maksimal %d nomor per broadcast", maxRecipients)
 	}
 
-	m.bcMu.Lock()
-	defer m.bcMu.Unlock()
-	for _, j := range m.broadcasts {
-		if st := j.summary().Status; st == BroadcastRunning || st == BroadcastPaused {
+	var uploaded *uploadedFile
+	if file != nil {
+		// Fail fast instead of uploading a file that can't be used.
+		m.bcMu.Lock()
+		active := m.hasActiveBroadcastLocked()
+		m.bcMu.Unlock()
+		if active {
 			return BroadcastDetail{}, ErrBroadcastActive
+		}
+		var err error
+		if uploaded, err = m.uploadFile(ctx, file); err != nil {
+			return BroadcastDetail{}, err
 		}
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	m.bcMu.Lock()
+	defer m.bcMu.Unlock()
+	if m.hasActiveBroadcastLocked() {
+		return BroadcastDetail{}, ErrBroadcastActive
+	}
+
+	jobCtx, cancel := context.WithCancel(context.Background())
 	j := &broadcastJob{
 		b: Broadcast{
 			ID:        newID(),
@@ -189,9 +204,15 @@ func (m *Manager) StartBroadcast(message string, to []RecipientInput, settings B
 		unit:       time.Second,
 		rng:        rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
 		send: func(ctx context.Context, to, text string) error {
+			if uploaded != nil {
+				return m.sendFile(ctx, to, uploaded, text)
+			}
 			_, err := m.sendText(ctx, to, text, false)
 			return err
 		},
+	}
+	if uploaded != nil {
+		j.b.Attachment = &uploaded.Attachment
 	}
 	for _, r := range recipients {
 		if r.Status == RecipientFailed {
@@ -202,8 +223,17 @@ func (m *Manager) StartBroadcast(message string, to []RecipientInput, settings B
 	if len(m.broadcasts) > maxKeptBroadcasts {
 		m.broadcasts = m.broadcasts[len(m.broadcasts)-maxKeptBroadcasts:]
 	}
-	go m.runBroadcast(ctx, j)
+	go m.runBroadcast(jobCtx, j)
 	return j.detail(), nil
+}
+
+func (m *Manager) hasActiveBroadcastLocked() bool {
+	for _, j := range m.broadcasts {
+		if st := j.summary().Status; st == BroadcastRunning || st == BroadcastPaused {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) runBroadcast(ctx context.Context, j *broadcastJob) {
