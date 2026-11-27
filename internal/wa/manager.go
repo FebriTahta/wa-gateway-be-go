@@ -71,6 +71,7 @@ type Manager struct {
 	state    State
 	messages []Message
 	cancelQR context.CancelFunc
+	qrReady  chan struct{} // closed when the current login emits its first QR code
 
 	subMu sync.Mutex
 	subs  map[chan Event]struct{}
@@ -133,7 +134,10 @@ func (m *Manager) Login() error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancelQR = cancel
+	qrReady := make(chan struct{})
+	m.qrReady = qrReady
 	m.mu.Unlock()
+	var qrOnce sync.Once
 
 	if cli.IsConnected() {
 		cli.Disconnect()
@@ -163,6 +167,7 @@ func (m *Manager) Login() error {
 				m.setState(func(s *State) {
 					*s = State{Status: StatusQR, QR: dataURL, QRExpiry: expiry}
 				})
+				qrOnce.Do(func() { close(qrReady) })
 			case "success":
 				// events.PairSuccess / events.Connected update the state.
 			case "timeout":
@@ -194,10 +199,24 @@ func (m *Manager) PairPhone(phone string) (string, error) {
 		return "", errors.New("nomor telepon tidak valid")
 	}
 	// Pair codes require an open connection with a pending QR login.
-	if !cli.IsConnected() {
+	m.mu.RLock()
+	qrReady := m.qrReady
+	m.mu.RUnlock()
+	if !cli.IsConnected() || qrReady == nil {
 		if err := m.Login(); err != nil {
 			return "", err
 		}
+		m.mu.RLock()
+		qrReady = m.qrReady
+		m.mu.RUnlock()
+	}
+	// The login handshake isn't finished until the first QR code arrives; requesting a
+	// pair code before that makes WhatsApp drop the websocket ("websocket disconnected
+	// before info query returned response").
+	select {
+	case <-qrReady:
+	case <-time.After(20 * time.Second):
+		return "", errors.New("timeout menunggu koneksi ke WhatsApp, coba lagi")
 	}
 	return cli.PairPhone(context.Background(), phone, true, whatsmeow.PairClientChrome, "Chrome (Mac OS)")
 }
